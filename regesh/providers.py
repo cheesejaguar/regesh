@@ -49,12 +49,30 @@ class FixtureModel:
         return ModelResult(text, record)
 
 
+def _http_origin(url):
+    parsed = urllib.parse.urlsplit(url)
+    default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+    if not default_port or not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        return None
+    port = parsed.port if parsed.port is not None else default_port
+    return parsed.scheme, parsed.hostname, port
+
+
+class _ModelRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        origin = _http_origin(req.full_url)
+        if origin is None or _http_origin(newurl) != origin:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class LocalChatModel:
     """Chat completions against a user-configured compatible server (e.g. vLLM).
 
     base_url must end at the API prefix, commonly http://localhost:8000/v1.
     Auth values are never persisted in records. The JSON request and response,
     raw response text, timing, usage, seed, and model identity are persisted.
+    Redirects may only stay within the configured scheme, host, and port.
     """
     identifier = "local-openai-compatible-v1"
 
@@ -65,12 +83,13 @@ class LocalChatModel:
         if not self.base_url or not self.model:
             raise ValueError("Configure REGESH_MODEL_BASE_URL and REGESH_MODEL_NAME, or pass both explicitly")
         parsed = urllib.parse.urlsplit(self.base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        if _http_origin(self.base_url) is None or parsed.query or parsed.fragment:
             raise ValueError("base_url must be an HTTP(S) API prefix without credentials, query, or fragment")
         if timeout <= 0:
             raise ValueError("timeout must be positive")
         self.timeout = timeout
         self.temperature = finite(temperature,0,2)
+        self._opener = urllib.request.build_opener(_ModelRedirectHandler())
 
     def complete(self, messages, *, seed=0, max_tokens=512, recorder=None):
         if not isinstance(max_tokens, int) or not 1 <= max_tokens <= 8192:
@@ -88,7 +107,7 @@ class LocalChatModel:
                   "mode": "live re-execution", "timeout_seconds": self.timeout}
         start = time.perf_counter()
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, body, headers), timeout=self.timeout) as response:
+            with self._opener.open(urllib.request.Request(url, body, headers), timeout=self.timeout) as response:
                 raw = response.read(4 * 1024 * 1024 + 1)
                 record["http_status"] = response.status
                 if len(raw) > 4 * 1024 * 1024:
